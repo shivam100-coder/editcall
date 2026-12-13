@@ -285,8 +285,26 @@ class _JournalState extends State<Journal> {
             ),
           PopupMenuButton<int>(
             enabled: !busy && file != null,
-            onSelected: (v) => backup(v == 0),
-            itemBuilder: (_) => const [
+            onSelected: (v) async {
+              if (v != 2) {
+                await backup(v == 0);
+                return;
+              }
+              if (await confirm(
+                    'Open phone history?',
+                    'Allow NovaCall to read up to 1,000 recent calls on this phone. Changes here affect the original Phone history. Write permission is requested when you confirm an edit. No uploads.',
+                    'Continue',
+                  ) &&
+                  context.mounted) {
+                await Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const PhoneHistory()),
+                );
+              }
+            },
+            itemBuilder: (_) => [
+              if (Platform.isAndroid)
+                const PopupMenuItem(value: 2, child: Text('Phone history')),
               PopupMenuItem(value: 0, child: Text('Encrypted backup')),
               PopupMenuItem(value: 1, child: Text('Restore backup')),
             ],
@@ -669,7 +687,8 @@ Future<String> unseal(List<String> a) => vault(a.first, a.last, false);
 
 class Editor extends StatefulWidget {
   final RowData? row;
-  const Editor(this.row, {super.key});
+  final bool device;
+  const Editor(this.row, {super.key, this.device = false});
   @override
   State<Editor> createState() => _EditorState();
 }
@@ -703,9 +722,14 @@ class _EditorState extends State<Editor> {
           child: ListView(
             padding: const EdgeInsets.all(20),
             children: [
-              const Text('Changes apply only to your NovaCall journal.'),
+              Text(
+                widget.device
+                    ? 'Original phone history • Review before saving'
+                    : 'Changes apply only to your NovaCall journal.',
+              ),
               const SizedBox(height: 18),
               TextFormField(
+                enabled: !widget.device,
                 initialValue: r['name'],
                 decoration: const InputDecoration(labelText: 'Name'),
                 onChanged: (s) => r['name'] = s.trim(),
@@ -716,7 +740,12 @@ class _EditorState extends State<Editor> {
                 decoration: const InputDecoration(labelText: 'Phone number'),
                 keyboardType: TextInputType.phone,
                 onChanged: (s) => r['phone'] = s.trim(),
-                validator: (s) => s!.trim().isEmpty && widget.row == null
+                validator: (s) =>
+                    widget.device &&
+                        s!.trim() != widget.row!['phone'] &&
+                        !RegExp(r'^\+?[0-9]{3,20}$').hasMatch(s.trim())
+                    ? 'Use 3–20 digits with optional +'
+                    : s!.trim().isEmpty && widget.row == null
                     ? 'Enter a number'
                     : null,
               ),
@@ -772,21 +801,23 @@ class _EditorState extends State<Editor> {
                 onChanged: (s) => r['seconds'] = int.tryParse(s) ?? 0,
               ),
               const SizedBox(height: 12),
-              TextFormField(
-                initialValue: r['note'],
-                decoration: const InputDecoration(
-                  labelText: 'Notes',
-                  alignLabelWithHint: true,
+              if (!widget.device)
+                TextFormField(
+                  initialValue: r['note'],
+                  decoration: const InputDecoration(
+                    labelText: 'Notes',
+                    alignLabelWithHint: true,
+                  ),
+                  maxLines: 5,
+                  maxLength: 2000,
+                  onChanged: (s) => r['note'] = s.trim(),
                 ),
-                maxLines: 5,
-                maxLength: 2000,
-                onChanged: (s) => r['note'] = s.trim(),
-              ),
-              SwitchListTile(
-                title: const Text('Starred'),
-                value: r['star'],
-                onChanged: (s) => setState(() => r['star'] = s),
-              ),
+              if (!widget.device)
+                SwitchListTile(
+                  title: const Text('Starred'),
+                  value: r['star'],
+                  onChanged: (s) => setState(() => r['star'] = s),
+                ),
               FilledButton.icon(
                 onPressed: () {
                   if (key.currentState!.validate() && r['date'] >= 0) {
@@ -798,7 +829,7 @@ class _EditorState extends State<Editor> {
                   }
                 },
                 icon: const Icon(Icons.check),
-                label: const Text('Save entry'),
+                label: Text(widget.device ? 'Review changes' : 'Save entry'),
               ),
             ],
           ),
@@ -806,4 +837,142 @@ class _EditorState extends State<Editor> {
       ),
     );
   }
+}
+
+class PhoneHistory extends StatefulWidget {
+  const PhoneHistory({super.key});
+  @override
+  State<PhoneHistory> createState() => _PhoneHistoryState();
+}
+
+class _PhoneHistoryState extends State<PhoneHistory> {
+  List<dynamic> calls = [];
+  bool loading = true;
+  String message = '';
+  @override
+  void initState() {
+    super.initState();
+    refresh();
+  }
+
+  Future<void> refresh() async {
+    setState(() {
+      loading = true;
+      message = '';
+      calls = [];
+    });
+    try {
+      calls = await channel.invokeListMethod('import') ?? [];
+    } on PlatformException catch (e) {
+      message = e.message ?? 'Access unavailable';
+    } finally {
+      if (mounted) setState(() => loading = false);
+    }
+  }
+
+  String describe(RowData r) =>
+      "${r['phone']}\n${kinds[r['kind']]} · ${r['seconds']} seconds\n${DateTime.fromMillisecondsSinceEpoch(r['date'])}";
+  Future<void> edit(List<dynamic> item) async {
+    final before = <String, dynamic>{
+      'phone': item[0],
+      'name': item[1],
+      'date': item[2],
+      'seconds': item[3],
+      'kind': item[4],
+    };
+    final after = await Navigator.push<RowData>(
+      context,
+      MaterialPageRoute(builder: (_) => Editor(before, device: true)),
+    );
+    if (!mounted || after == null || describe(before) == describe(after)) {
+      return;
+    }
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Change original call?'),
+        content: SingleChildScrollView(
+          child: Text(
+            'Before\n${describe(before)}\n\nAfter\n${describe(after)}\n\nThis changes the Phone app record. Journal backups cannot undo this edit.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('Update phone'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || yes != true) return;
+    setState(() => loading = true);
+    var status = 'Could not verify the change';
+    try {
+      final ok = await channel.invokeMethod('applyEdit', [
+        item,
+        [after['phone'], after['date'], after['seconds'], after['kind']],
+      ]);
+      if (ok == true) status = 'Original call updated and verified';
+    } on PlatformException catch (e) {
+      status = e.message ?? status;
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(status)));
+    await refresh();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(
+      title: const Text('Phone history'),
+      actions: [
+        IconButton(
+          onPressed: loading ? null : refresh,
+          icon: const Icon(Icons.refresh),
+        ),
+      ],
+    ),
+    body: SafeArea(
+      child: loading
+          ? const Center(child: CircularProgressIndicator())
+          : calls.isEmpty
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(message.isEmpty ? 'No recent calls' : message),
+              ),
+            )
+          : ListView.builder(
+              itemCount: calls.length + 1,
+              itemBuilder: (c, i) {
+                if (i == 0) {
+                  return const ListTile(
+                    leading: Icon(Icons.info_outline),
+                    title: Text('Original device records'),
+                    subtitle: Text(
+                      'Tap a call to review an edit. Journal copies stay separate.',
+                    ),
+                  );
+                }
+                final r = calls[i - 1] as List;
+                final canEdit = r[6] == 1 && r[0].toString().isNotEmpty;
+                return ListTile(
+                  leading: Icon(icons[r[4]], color: colors[r[4]]),
+                  title: Text(canEdit ? r[0] : 'Private / unavailable'),
+                  subtitle: Text(
+                    '${stamp(c, r[2])}\n${kinds[r[4]]} · ${duration(r[3])}',
+                  ),
+                  trailing: Icon(
+                    canEdit ? Icons.edit_outlined : Icons.lock_outline,
+                  ),
+                  onTap: canEdit ? () => edit(r) : null,
+                );
+              },
+            ),
+    ),
+  );
 }
